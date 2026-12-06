@@ -1,7 +1,8 @@
-# Tool to convert Ys VIII models in it3 format to glTF.  Not as useful as TwnKey's
+# Tool to convert Ys VIII models and animations in it3 format to glTF.  Not as useful as TwnKey's
 # script, but is meant to be used as a research tool.
 #
 # Usage:  Run by itself without commandline arguments and it will convert it3 files that it finds.
+#         Animations can only be extracted if the companion .mtb file is available.
 #
 # For command line options (including option to dump vertices), run:
 # /path/to/python3 ys8_it3_to_basic_gltf.py --help
@@ -15,14 +16,199 @@
 # GitHub eArmada8/Ys8_IT3
 
 try:
-    import io, struct, sys, re, os, glob, numpy, json
+    import io, struct, sys, re, copy, os, glob, numpy, json
     from ys8_it3_export_assets import *
 except ModuleNotFoundError as e:
     print("Python module missing! {}".format(e.msg))
     input("Press Enter to abort.")
     raise   
 
-def obtain_skeleton_data (it3_contents, it3_filename, flip_axis = True):
+# Global variable
+ani_fps = 30
+
+def read_null_terminated_string (f):
+    txt = b''
+    while (ltr := f.read(1)) != b'\x00':
+        txt += ltr
+    return(txt.decode('utf-8'))
+
+def read_mtb (f):
+    f.seek(0,2)
+    f_len = f.tell()
+    f.seek(0,0)
+    magic = read_null_terminated_string(f)
+    if magic == 'YS7_MTD':
+        ver = 8
+        version, = struct.unpack("<I",f.read(4))
+        if version >= 0x2000000:
+            f.seek(8,1)
+        if version == 0x10000000:
+            ver = 9
+        count1, = struct.unpack("<I",f.read(4))
+        f.seek(count1*6 + 0x12, 1)
+        ani_timings = []
+        bones = []
+        while f.tell() < f_len:
+            sec_id, = struct.unpack("<H",f.read(2))
+            if sec_id == 0x104:
+                f.seek({8:0x40,9:0x60}[ver],1)
+            elif sec_id == 0x110:
+                f.seek({8:0x84,9:0xA4}[ver],1)
+            elif sec_id == 0x107:
+                f.seek({8:0x84,9:0xB4}[ver],1)
+            elif sec_id == 0x102: # Names
+                num_entries, size_entry = struct.unpack("<2I", f.read(8))
+                for _ in range(num_entries):
+                    ani = {'name': f.read(0x20).rstrip(b'\x00').decode('utf-8')}
+                    ani['length'],ani['start'],ani['end'] = struct.unpack("<3I", f.read(12))
+                    ani_timings.append(ani)
+            elif sec_id in [0x10B, 0x11B, 0x11E, 0x11F, 0x120, 0x121]:
+                num_entries, size_entry = struct.unpack("<2I", f.read(8))
+                f.seek(num_entries * size_entry,1)
+            elif sec_id == 0x108:
+                num_entries, = struct.unpack("<I",f.read(4))
+                for _ in range(num_entries):
+                    f.seek(0x25,1) #0x20 + 1 + 4
+                    size_entry, = struct.unpack("<I",f.read(4))
+                    f.seek(size_entry,1)
+            elif sec_id == 0x109:
+                num_entries, = struct.unpack("<I",f.read(4))
+                for _ in range(num_entries):
+                    f.seek(4,1)
+                    size_entry, = struct.unpack("<I",f.read(4))
+                    f.seek(size_entry,1)
+            elif sec_id == 0x10d:
+                num_entries, = struct.unpack("<I",f.read(4))
+                f.seek(num_entries*0x1C,1)
+            elif sec_id == 0x10f: # Bones
+                num_entries, size_entry = struct.unpack("<2I", f.read(8))
+                for _ in range(num_entries):
+                    start = f.tell()
+                    bones.append(read_null_terminated_string(f))
+                    f.seek(start + size_entry,0)
+            elif sec_id == 0x117:
+                num_entries, = struct.unpack("<I",f.read(4))
+                f.seek(num_entries*4+4,1)
+            elif sec_id in [0x111, 0x112, 0x113, 0x114, 0x115, 0x116, 0x119, 0x11D]:
+                size_entry, = struct.unpack("<I",f.read(4))
+                if sec_id in [0x112, 0x119]:
+                    f.seek(12,1)
+                elif sec_id in [0x115, 0x11D]:
+                    f.seek(4,1)
+                f.seek(size_entry,1)
+            elif sec_id in [0x11A,0x11C]:
+                f.seek({0x11A:32, 0x11C:4}[sec_id],1)
+            elif sec_id == 0x112:
+                f.seek(12,1)
+            else:
+                print("Unknown section!  Fail!  Start: {0}, Section ID: {1}".format(f.tell()-2, hex(sec_id)))
+                raise
+        return(ani_timings, bones)
+    else:
+        return(False,False)
+
+def split_animations_with_mtb (mtb_filename, ani_struct):
+    with open(mtb_filename,'rb') as f:
+        ani_timings, bones = read_mtb (f)
+        inv_fps = 1.0 / ani_fps
+        ani_structs = []
+        seen_names = set()
+        for i in range(len(ani_timings)):
+            if ani_timings[i]['end'] < ani_timings[i]['start']:
+                continue # Not sure why these exist
+            # There are duplicates, so add a suffix if needed
+            base_name = ani_timings[i]['name']
+            clip_name = base_name
+            suffix = 0
+            while clip_name in seen_names:
+                clip_name = f"{base_name}_{suffix}"
+                suffix += 1
+            seen_names.add(clip_name)
+            struct_ = []
+            for j in range(len(ani_struct)):
+                left = numpy.searchsorted(ani_struct[j]['inputs'], ani_timings[i]['start'], side='left')
+                right = numpy.searchsorted(ani_struct[j]['inputs'], ani_timings[i]['end'], side='right')
+                struct_.append({
+                    'bone': ani_struct[j]['bone'],
+                    'type': ani_struct[j]['type'],
+                    'inputs': (ani_struct[j]['inputs'][left:right] - ani_timings[i]['start']) * inv_fps,
+                    'outputs': ani_struct[j]['outputs'][left:right],
+                })
+            ani_structs.append({'name': clip_name, 'length': ani_timings[i]['length'], 'data': struct_})
+    return(ani_structs)
+
+def convert_matrix_to_trs (matrix):
+    scale = [numpy.linalg.norm(matrix[0:3]), numpy.linalg.norm(matrix[4:7]),\
+        numpy.linalg.norm(matrix[8:11])]
+    r_mtx = numpy.array([(matrix[0:3]/scale[0]).tolist(),\
+        (matrix[4:7]/scale[1]).tolist(),\
+        (matrix[8:11]/scale[2]).tolist()]) # Row-major
+    # Enforce orthogonality of rotation matrix, Premelani W and Bizard P "Direction Cosine Matrix IMU: Theory" Diy Drone: Usa 1 (2009).
+    if (error := numpy.dot(r_mtx[0],r_mtx[1])) != 0.0:
+        vectors = [r_mtx[0]-(error/2)*r_mtx[1], r_mtx[1]-(error/2)*r_mtx[0]]
+        vectors.append(numpy.cross(vectors[0], vectors[1]))
+        r_mtx = numpy.array([x/numpy.linalg.norm(x) for x in vectors])
+    # Adapted from Day M. "Converting a Rotation Matrix to a Quaternion." Insomniac Games (13 Jan 2015)
+    if (r_mtx[2][2] < 0):
+        if (r_mtx[0][0] > r_mtx[1][1]):
+            t = 1 + r_mtx[0][0] - r_mtx[1][1] - r_mtx[2][2]
+            q = numpy.array([t, r_mtx[0][1]+r_mtx[1][0], r_mtx[2][0]+r_mtx[0][2], r_mtx[1][2]-r_mtx[2][1]])
+        else:
+            t = 1 - r_mtx[0][0] + r_mtx[1][1] - r_mtx[2][2]
+            q = numpy.array([r_mtx[0][1]+r_mtx[1][0], t, r_mtx[1][2]+r_mtx[2][1], r_mtx[2][0]-r_mtx[0][2]])
+    else:
+        if (r_mtx[0][0] < -r_mtx[1][1]):
+            t = 1 - r_mtx[0][0] - r_mtx[1][1] + r_mtx[2][2]
+            q = numpy.array([r_mtx[2][0]+r_mtx[0][2], r_mtx[1][2]+r_mtx[2][1], t, r_mtx[0][1]-r_mtx[1][0]])
+        else:
+            t = 1 + r_mtx[0][0] + r_mtx[1][1] + r_mtx[2][2]
+            q = numpy.array([r_mtx[1][2]-r_mtx[2][1], r_mtx[2][0]-r_mtx[0][2], r_mtx[0][1]-r_mtx[1][0], t])
+    q *= 0.5 / math.sqrt(t) #xyzw
+    return(matrix[12:15], q.tolist(), scale) #TRS
+
+# Swaps Y and Z axes and negates the new Z components for a -90° X rotation
+def flip_matrix_up (m):
+    return([(-m[idx] if negate else m[idx]) for idx, negate
+        in [(0, False), (2, False), (1, True),  (3, False),
+            (8, False), (10, False),(9, True),  (11, False),
+            (4, True),  (6, True),  (5, False), (7, False),
+            (12, False),(14, False),(13, True), (15, False)]])
+
+def flip_node_up_for_gltf (node):
+    # Grab the original transform
+    if 'matrix' in node:
+        node['matrix'] = flip_matrix_up(node['matrix'])
+        return(node)
+    else:
+        t = node.get('translation', [0,0,0])
+        r = node.get('rotation', [0,0,0,1])
+        s = node.get('scale', [1,1,1])
+    # Remove the original transform
+    node.pop('matrix', None)
+    node.pop('translation', None)
+    node.pop('rotation', None)
+    node.pop('scale', None)
+    # Rotate the transform
+    t = [t[0], t[2], -t[1]]
+    r = [r[0], r[2], -r[1], r[3]] #xyzw
+    s = [s[0], s[2], s[1]]
+    # Write back the new transform
+    if not t == [0,0,0]:
+        node['translation'] = t
+    if not r == [0,0,0,1]:
+        node['rotation'] = r #xyzw
+    if not s == [1,1,1]:
+        node['scale'] = s
+    return(node)
+
+def flip_array_up (vector_array, path):
+    vector_array = vector_array.reshape(-1, 4 if path == 'rotation' else 3)
+    vector_array[:, [1, 2]] = vector_array[:, [2, 1]] # Swap Y and Z
+    if path in ['translation', 'rotation']:
+        vector_array[:, 2] *= -1.0 # Negate new Z
+    return vector_array
+
+def obtain_skeleton_data (it3_contents, it3_filename):
     nodes = [x for x in it3_contents if x['type'] == 'INFO']
     node_dict = {}
     if len(set([x['data']['name'] for x in nodes])) != len(nodes):
@@ -30,11 +216,8 @@ def obtain_skeleton_data (it3_contents, it3_filename, flip_axis = True):
         return(False)
     node_dict = dict([(nodes[i]['data']['name'], i+1) for i in range(len(nodes))]) #root starts at 1
     chid_dict = dict([(x['info_name'], x['data']['children']) for x in it3_contents if x['type'] == 'CHID'])
-    # Insert an empty node at the origin, since root starts at 1.  Flip axis is default
-    if flip_axis: # Change Y up / -X forward to Z up / Y forward
-        base_node = [[1.0,0.0,0.0,0.0],[0.0,0.0,-1.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,0.0,1.0]]
-    else:
-        base_node = [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]
+    # Insert an empty node at the origin, since root starts at 1.
+    base_node = [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]
     node_blocks = [{'id': 0, 'name': it3_filename[:-4], 'rel_matrix': base_node, 'children':[1]}]
     for i in range(len(nodes)):
         node_block = {}
@@ -117,7 +300,7 @@ def convert_submesh_for_gltf(submesh, flip_axis = True):
             if new_element['SemanticName'] in need_fewer_values.keys():
                 dxgi_format = truncated_dxgi[need_fewer_values[new_element['SemanticName']]]
                 buffer = [x[0:need_fewer_values[new_element['SemanticName']]] for x in submesh['vb'][i]["Buffer"]]
-                if new_element['SemanticName'] in has_axes and flip_axis == True and has_weights:
+                if new_element['SemanticName'] in has_axes and flip_axis == True:# and has_weights:
                     buffer = [[x[0],x[2],-x[1]] for x in buffer]
                 if new_element['SemanticName'] in normalize:
                     buffer = [(x/numpy.linalg.norm(x)).tolist() if numpy.linalg.norm(x) > 1e-5 else x for x in buffer]
@@ -127,7 +310,7 @@ def convert_submesh_for_gltf(submesh, flip_axis = True):
             else:
                 dxgi_format = submesh['fmt']['elements'][i]['Format']
                 buffer = list(submesh['vb'][i]['Buffer'])
-                if new_element['SemanticName'] in has_axes and flip_axis == True and has_weights:
+                if new_element['SemanticName'] in has_axes and flip_axis == True: # and has_weights:
                     buffer = [[x[0],x[2],-x[1], x[3]] for x in buffer]
                 if new_element['SemanticName'] in normalize:
                     for j in range(len(buffer)):
@@ -215,7 +398,8 @@ def generate_materials(gltf_data, it3_contents):
             gltf_data['materials'].append(material)
     return(gltf_data, material_lookup)
 
-def write_glTF(filename, it3_contents, mesh_struct, skel_struct, flip_axis = True, render_non_skel_meshes = False):
+def write_model_glTF (filename, it3_contents, mesh_struct, skel_struct, flip_axis = True,
+        render_non_skel_meshes = False, write_glb = True):
     gltf_data = {}
     gltf_data['asset'] = { 'version': '2.0' }
     gltf_data['accessors'] = []
@@ -242,6 +426,8 @@ def write_glTF(filename, it3_contents, mesh_struct, skel_struct, flip_axis = Tru
     for i in range(len(skel_struct)):
         node = {'children': skel_struct[i]['children'], 'name': skel_struct[i]['name'],\
             'matrix': [x for y in numpy.array(skel_struct[i]['rel_matrix']).tolist() for x in y]}
+        if flip_axis == True:
+            node = flip_node_up_for_gltf(node)
         gltf_data['nodes'].append(node)
     for i in range(len(gltf_data['nodes'])):
         if len(gltf_data['nodes'][i]['children']) == 0:
@@ -258,7 +444,7 @@ def write_glTF(filename, it3_contents, mesh_struct, skel_struct, flip_axis = Tru
             for j in range(len(mesh_struct[i]["meshes"])): # Submesh
                 this_mesh_has_weights = True
                 print("Processing {0} submesh {1}...".format(mesh_struct[i]["name"], j))
-                submesh = convert_submesh_for_gltf(mesh_struct[i]["meshes"][j], flip_axis = flip_axis)
+                submesh = convert_submesh_for_gltf(mesh_struct[i]["meshes"][j], flip_axis)
                 gltf_fmt = submesh['fmt']
                 primitive = {"attributes":{}}
                 vb_stream = io.BytesIO()
@@ -336,6 +522,8 @@ def write_glTF(filename, it3_contents, mesh_struct, skel_struct, flip_axis = Tru
                 for k in global_node_dict:
                     inv_bind_mtx = [num for row in numpy.linalg.inv(numpy.array(skel_struct[global_node_dict[k]]['matrix'])).tolist() for num in row]
                     inv_bind_mtx = [round(x,15) for x in inv_bind_mtx]
+                    if flip_axis == True:
+                        inv_bind_mtx = flip_matrix_up(inv_bind_mtx)
                     inv_mtx_buffer += struct.pack("<16f", *inv_bind_mtx)
                 gltf_data['skins'].append({"inverseBindMatrices": len(gltf_data['accessors']), "joints": list(global_node_dict.values())})
                 gltf_data['accessors'].append({"bufferView" : buffer_view,\
@@ -347,18 +535,119 @@ def write_glTF(filename, it3_contents, mesh_struct, skel_struct, flip_axis = Tru
                     "byteLength": len(inv_mtx_buffer)})
                 buffer_view += 1
                 giant_buffer += inv_mtx_buffer
-    gltf_data['buffers'].append({"byteLength": len(giant_buffer), "uri": filename[:-4]+'.bin'})
-    with open(filename[:-4]+'.bin', 'wb') as f:
-        f.write(giant_buffer)
-    with open(filename[:-4]+'.gltf', 'wb') as f:
-        f.write(json.dumps(gltf_data, indent=4).encode("utf-8"))
+    gltf_data['buffers'].append({"byteLength": len(giant_buffer)})
+    if write_glb == True:
+        with open(filename[:-4]+'.glb', 'wb') as f:
+            jsondata = json.dumps(gltf_data).encode('utf-8')
+            jsondata += b' ' * (4 - len(jsondata) % 4)
+            f.write(struct.pack('<III', 1179937895, 2, 12 + 8 + len(jsondata) + 8 + len(giant_buffer)))
+            f.write(struct.pack('<II', len(jsondata), 1313821514))
+            f.write(jsondata)
+            f.write(struct.pack('<II', len(giant_buffer), 5130562))
+            f.write(giant_buffer)
+    else:
+        gltf_data['buffers'][0]["uri"] = filename[:-4]+'.bin'
+        with open(filename[:-4]+'.bin', 'wb') as f:
+            f.write(giant_buffer)
+        with open(filename[:-4]+'.gltf', 'wb') as f:
+            f.write(json.dumps(gltf_data, indent=4).encode("utf-8"))
 
-def process_it3 (it3_filename, flip_axis = True, render_non_skel_meshes = False, overwrite = False):
+def write_ani_glTF_base (skel_struct, flip_axis = True):
+    gltf_data = {}
+    gltf_data['asset'] = { 'version': '2.0' }
+    gltf_data['accessors'] = []
+    gltf_data['animations'] = [{ 'channels': [], 'samplers': [] }]
+    gltf_data['bufferViews'] = []
+    gltf_data['buffers'] = []
+    gltf_data['nodes'] = []
+    gltf_data['scenes'] = [{}]
+    gltf_data['scenes'][0]['nodes'] = [0]
+    gltf_data['scene'] = 0
+    gltf_data['skins'] = []
+    for i in range(len(skel_struct)):
+        t,r,s = convert_matrix_to_trs([x for y in numpy.array(skel_struct[i]['rel_matrix']).tolist() for x in y])
+        g_node = {'children': skel_struct[i]['children'], 'name': skel_struct[i]['name']}
+        if not t == [0.0, 0.0, 0.0]:
+            g_node['translation'] = t
+        if not r == [0.0, 0.0, 0.0, 1.0]:
+            g_node['rotation'] = r
+        if not s == [1.0, 1.0, 1.0]:
+            g_node['scale'] = s
+        if flip_axis == True:
+            g_node = flip_node_up_for_gltf(g_node)
+        gltf_data['nodes'].append(g_node)
+    for i in range(len(gltf_data['nodes'])):
+        if len(gltf_data['nodes'][i]['children']) == 0:
+            del(gltf_data['nodes'][i]['children'])
+    skin = {}
+    skin['skeleton'] = 0
+    joints = [i for i in range(len(gltf_data['nodes'])) if i != 0]
+    if len(joints) > 0:
+        skin['joints'] = joints
+    gltf_data['skins'].append(skin)
+    return (gltf_data)
+
+def write_ani_glTF (gltf_data, filename, ani_struct = [], write_glb = True, flip_axis = True):
+    giant_buffer = bytes()
+    buffer_view = 0
+    node_dict = {gltf_data['nodes'][j]['name']:j for j in range(len(gltf_data['nodes']))}
+    for i in range(len(ani_struct['data'])):
+        if ani_struct['data'][i]['type'] in [0,1,2]:
+            if ani_struct['data'][i]['bone'] in node_dict.keys() and len(ani_struct['data'][i]['inputs']) > 0:
+                sampler = { 'input': len(gltf_data['accessors']), 'interpolation': 'LINEAR', 'output':  len(gltf_data['accessors'])+1 }
+                channel = { 'sampler': len(gltf_data['animations'][0]['samplers']),\
+                    'target': { 'node': node_dict[ani_struct['data'][i]['bone']],\
+                    'path': {0:'translation',1:'rotation',2:'scale'}[ani_struct['data'][i]['type']] } }
+                ani_inputs = ani_struct['data'][i]['inputs']
+                gltf_data['accessors'].append({"bufferView" : len(gltf_data['bufferViews']),\
+                    "componentType": 5126,\
+                    "count": len(ani_inputs),\
+                    "type": 'SCALAR',\
+                    "max": [max(ani_inputs)], "min": [min(ani_inputs)]})
+                input_buffer = numpy.array(ani_inputs, dtype='float32').tobytes()
+                gltf_data['bufferViews'].append({"buffer": 0,\
+                    "byteOffset": len(giant_buffer),\
+                    "byteLength": len(input_buffer)})                    
+                giant_buffer += input_buffer
+                gltf_data['accessors'].append({"bufferView" : len(gltf_data['bufferViews']),\
+                    "componentType": 5126,\
+                    "count": len(ani_struct['data'][i]['outputs']),\
+                    "type": {0:'VEC3', 1:'VEC4', 2:'VEC3'}[ani_struct['data'][i]['type']]})
+                output_array = numpy.array(ani_struct['data'][i]['outputs'],dtype='float32')
+                if flip_axis == True:
+                    output_array = flip_array_up(output_array,
+                        {0:'translation',1:'rotation',2:'scale'}[ani_struct['data'][i]['type']])
+                output_buffer = output_array.tobytes()
+                gltf_data['bufferViews'].append({"buffer": 0,\
+                    "byteOffset": len(giant_buffer),\
+                    "byteLength": len(output_buffer)})                    
+                giant_buffer +=output_buffer
+                gltf_data['animations'][0]['channels'].append(channel)
+                gltf_data['animations'][0]['samplers'].append(sampler)
+    gltf_data['buffers'].append({"byteLength": len(giant_buffer)})
+    if write_glb == True:
+        with open(filename[:-4] + '_' + ani_struct['name'] +'.glb', 'wb') as f:
+            jsondata = json.dumps(gltf_data).encode('utf-8')
+            jsondata += b' ' * (4 - len(jsondata) % 4)
+            f.write(struct.pack('<III', 1179937895, 2, 12 + 8 + len(jsondata) + 8 + len(giant_buffer)))
+            f.write(struct.pack('<II', len(jsondata), 1313821514))
+            f.write(jsondata)
+            f.write(struct.pack('<II', len(giant_buffer), 5130562))
+            f.write(giant_buffer)
+    else:
+        gltf_data['buffers'][0]["uri"] = filename[:-4] + '_' + ani_struct['name']+'.bin'
+        with open(filename[:-4] + '_' + ani_struct['name'] +'.bin', 'wb') as f:
+            f.write(giant_buffer)
+        with open(filename[:-4] + '_' + ani_struct['name'] +'.gltf', 'wb') as f:
+            f.write(json.dumps(gltf_data, indent=4).encode("utf-8"))
+
+def process_it3 (it3_filename, flip_axis = True, render_non_skel_meshes = False, overwrite = False, write_glb = True):
     print("Processing {0}...".format(it3_filename))
     with open(it3_filename, "rb") as f:
         it3_contents = parse_it3(f)
         it3_contents, mesh_struct = obtain_mesh_data(f, it3_contents, it3_filename, preserve_gl_order = False, trim_for_gpu = True)
-    skel_struct = obtain_skeleton_data(it3_contents, it3_filename, flip_axis = flip_axis)
+        full_ani_struct = obtain_animation_data(f, it3_contents)
+    skel_struct = obtain_skeleton_data(it3_contents, it3_filename)
     if skel_struct == False:
         print('Error: duplicate INFO names, corrupt IT3.  Skipping file...')
         return
@@ -366,8 +655,13 @@ def process_it3 (it3_filename, flip_axis = True, render_non_skel_meshes = False,
         if str(input(it3_filename[:-4] + ".gltf exists! Overwrite? (y/N) ")).lower()[0:1] == 'y':
             overwrite = True
     if (overwrite == True) or not os.path.exists(it3_filename[:-4] + '.gltf'):
-        write_glTF(it3_filename, it3_contents, mesh_struct, skel_struct, flip_axis = flip_axis,\
-            render_non_skel_meshes = render_non_skel_meshes)
+        write_model_glTF(it3_filename, it3_contents, mesh_struct, skel_struct, flip_axis, render_non_skel_meshes, write_glb)
+        if os.path.exists(it3_filename[:-4]+'.mtb'):
+            print("Processing animations using {}...".format(it3_filename[:-4]+'.mtb'))
+            ani_structs = split_animations_with_mtb(it3_filename[:-4]+'.mtb', full_ani_struct)
+            gltf_base_data = write_ani_glTF_base(skel_struct, flip_axis)
+            for ani_struct in ani_structs:
+                write_ani_glTF(copy.deepcopy(gltf_base_data), it3_filename, ani_struct, write_glb, flip_axis)
 
 if __name__ == "__main__":
     # Set current directory
@@ -380,14 +674,15 @@ if __name__ == "__main__":
     if len(sys.argv) > 1:
         import argparse
         parser = argparse.ArgumentParser()
-        parser.add_argument('-n', '--no_axis_flip', help="Keep Y up", action="store_false")
+        parser.add_argument('-n', '--no_axis_flip', help="Keep Z up", action="store_false")
         parser.add_argument('-r', '--render_no_skel', help="Render meshes without weights", action="store_true")
+        parser.add_argument('-t', '--textformat', help="Write gltf instead of glb", action="store_false")
         parser.add_argument('-o', '--overwrite', help="Overwrite existing files", action="store_true")
         parser.add_argument('it3_filename', help="Name of it3 file to process.")
         args = parser.parse_args()
         if os.path.exists(args.it3_filename) and args.it3_filename[-4:].lower() == '.it3':
-            process_it3(args.it3_filename, flip_axis = args.no_axis_flip,\
-                render_non_skel_meshes = args.render_no_skel, overwrite = args.overwrite)
+            process_it3(args.it3_filename, flip_axis = args.no_axis_flip, render_non_skel_meshes = args.render_no_skel,
+                write_glb = args.textformat, overwrite = args.overwrite)
     else:
         it3_files = glob.glob('*.it3')
         for i in range(len(it3_files)):

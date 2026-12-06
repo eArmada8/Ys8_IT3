@@ -6,13 +6,18 @@
 # For command line options, run:
 # /path/to/python3 ys8_it3_export_assets.py --help
 #
+# Requires numpy and pyquaternion.
+# These can be installed by:
+# /path/to/python3 -m pip install numpy pyquaternion
+#
 # Requires lib_falcompress.py and lib_fmtibvb.py, put in the same directory
 #
 # GitHub eArmada8/Ys8_IT3
 
 try:
-    import struct, math, base64, io, json, os, sys, glob
+    import struct, math, numpy, base64, io, json, os, sys, glob
     from itertools import chain
+    from pyquaternion import Quaternion
     from lib_falcompress import *
     from lib_fmtibvb import *
 except ModuleNotFoundError as e:
@@ -22,7 +27,6 @@ except ModuleNotFoundError as e:
 
 # This script outputs non-empty vgmaps by default, change the following line to True to change
 complete_vgmaps_default = True
-ani_fps = 24
 
 def make_fmt(mask, game_version = 1):
     fmt = {'stride': '0', 'topology': 'trianglelist', 'format':\
@@ -182,8 +186,19 @@ def parse_chid_block (f):
 
 def parse_jntv_block (f):
     # per @lm: rotation_mode values 1-6 are xyz,xzy,yxz,yzx,zxy,zyx
-    return {'rotation_values': list(struct.unpack("<4f", f.read(16))),\
+    rot_values = ['', 'xyz', 'xzy' , 'yxz', 'yzx', 'zxy', 'zyx']
+    jntv_block = {'rotation_values': list(struct.unpack("<4f", f.read(16))),\
         'rotation_mode': struct.unpack("<I", f.read(4))[0]}
+    if jntv_block['rotation_mode'] in range(1,7):
+        axis_qs = {}
+        axis_qs['x'] = Quaternion(axis=(1.0, 0.0, 0.0), radians=jntv_block['rotation_values'][0])
+        axis_qs['y'] = Quaternion(axis=(0.0, 1.0, 0.0), radians=jntv_block['rotation_values'][1])
+        axis_qs['z'] = Quaternion(axis=(0.0, 0.0, 1.0), radians=jntv_block['rotation_values'][2])
+        q = (axis_qs[rot_values[jntv_block['rotation_mode']][0]]
+            * axis_qs[rot_values[jntv_block['rotation_mode']][1]]
+            * axis_qs[rot_values[jntv_block['rotation_mode']][2]])
+        jntv_block['rotation_q'] = q.elements.tolist()
+    return(jntv_block)
 
 def parse_mat4_block (f):
     def read_mat4_string(f):
@@ -297,6 +312,8 @@ def parse_bon3_block (f):
         addr_bone += 64
     return({'mesh_name': mesh_name, 'joints': joints, 'bones': bones})
 
+KF_DTYPE = numpy.dtype([('data','<f4',(4,)), ('pad','V48'), ('tick','<u4'), ('flag','<u4')])
+
 def parse_kan7_block (f):
     header = struct.unpack("<10I", f.read(40))
     raw_blocks = {}
@@ -305,21 +322,13 @@ def parse_kan7_block (f):
             _ = f.seek(4,1) #Block size
             raw_blocks[i] = parse_data_blocks(f)
     blocks = {}
-    for i in raw_blocks:
-        with io.BytesIO(raw_blocks[i]) as ff:
-            block = {}
-            block['magic'] = ff.read(4).decode('utf-8')
-            block['check'],_,num_kf,_,block['unit'] = struct.unpack("<5I",ff.read(20))
-            block['keyframes'] = []
-            ff.seek(40,1)
-            for j in range(num_kf):
-                kf = {}
-                kf['data'] = list(struct.unpack('<4f', ff.read(16)))
-                ff.seek(48,1)
-                kf['tick'], = struct.unpack('<I', ff.read(4))
-                ff.seek(4,1)
-                block['keyframes'].append(kf)
-            blocks[i] = block
+    for i, raw_bytes in raw_blocks.items():
+        magic = raw_bytes[:4].decode('utf-8')
+        version, _, num_kf, flags, mode = struct.unpack_from("<5I", raw_bytes, 4)
+        # Keyframes start after 4 (magic) + 20 (header) + 40 (seek) = 64 bytes
+        kf_array = numpy.frombuffer(raw_bytes, dtype=KF_DTYPE, count=num_kf, offset=64)
+        blocks[i] = {'flags': flags, 'mode': mode, 'data': kf_array['data'],
+            'ticks': kf_array['tick'], 'flags_kf': kf_array['flag']}
     return(blocks)
 
 # Thank you to Kyuuhachi for partially reversing VPA7/VPA8 and sharing his findings with me!
@@ -435,20 +444,63 @@ def parse_vpax_block (f, block_type, trim_for_gpu = False):
             section_info.append(mesh)
     return(section_info, mesh_buffers)
 
+# Vectorised Hamilton product for (N, 4) arrays in [w, x, y, z] format
+def multiply_quats_w_numpy (q1, q2):
+    w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
+    w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
+    return numpy.stack([
+        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+        w1*z2 + x1*y2 - y1*x2 + z1*w2
+    ], axis=-1)
+
+def transform_rotations_with_jntv (xyz, base_q_wxyz, rotation_mode):
+    rot_values = ['', 'xyz', 'xzy', 'yxz', 'yzx', 'zxy', 'zyx']
+    order = rot_values[rotation_mode]
+    # Convert xyz from Euler angles (in degrees) to a quaternion (wxyz)
+    half_rad = numpy.radians(xyz) * 0.5
+    c, s = numpy.cos(half_rad), numpy.sin(half_rad)
+    zeros = numpy.zeros_like(c[:, 0])
+    axis_qs = {'x': numpy.stack([c[:, 0], s[:, 0], zeros, zeros], axis=-1),
+        'y': numpy.stack([c[:, 1], zeros, s[:, 1], zeros], axis=-1),
+        'z': numpy.stack([c[:, 2], zeros, zeros, s[:, 2]], axis=-1)}
+    # Multiply axes in rotation_mode order, multiply by base_q (the JNTV quaternion), and conjugate the result
+    raw_q = multiply_quats_w_numpy(multiply_quats_w_numpy(axis_qs[order[0]], axis_qs[order[1]]), axis_qs[order[2]])
+    final_q = multiply_quats_w_numpy(raw_q, numpy.asarray(base_q_wxyz, dtype=numpy.float64))
+    final_q[:, 1:] *= -1.0 # Conjugate (negate x, y, z)
+    return final_q[:, [1, 2, 3, 0]].tolist() # wxyz -> xyzw
+
 def obtain_animation_data (f, it3_contents):
-    global ani_fps
     kan_blocks = [i for i in range(len(it3_contents)) if it3_contents[i]['type'] in ['KAN7']]
-    ani_struct = []
+    jntv_rotation = {it3_contents[i]['info_name']: it3_contents[i]['data']['rotation_q']
+        for i in range(len(it3_contents))
+        if it3_contents[i]['type'] in ['JNTV'] and 'rotation_q' in it3_contents[i]['data']}
+    full_ani_struct = []
+    import time
     for i in range(len(kan_blocks)):
         print("Processing animation section {0}".format(it3_contents[kan_blocks[i]]['info_name']))
         f.seek(it3_contents[kan_blocks[i]]['section_start_offset'],0)
         ani_data = parse_kan7_block(f)
-        for ani_channel in ani_data:
+        for ani_channel, ch_data in ani_data.items():
             if ani_channel in [0,1,2]:
-                ani_struct.append({'bone': it3_contents[kan_blocks[i]]['info_name'], 'type': ani_channel,\
-                    'inputs': [x['tick']/ani_fps for x in ani_data[ani_channel]['keyframes']],\
-                    'outputs': [x['data'][0:{0:3,1:4,2:3}[ani_channel]] for x in ani_data[ani_channel]['keyframes']]})
-    return(ani_struct)
+                if ani_channel == 1:
+                    if ch_data['mode'] in range(1, 7):
+                        # Rotations is in Euler angles, modified by JNTV (base_q)
+                        base_q = jntv_rotation.get(it3_contents[kan_blocks[i]]['info_name'], numpy.array([1.0, 0.0, 0.0, 0.0]))
+                        rotations = transform_rotations_with_jntv(ch_data['data'][:, :3], base_q, ch_data['mode'])
+                    elif ch_data['mode'] == 7:
+                        # Data is in quaternions, only conjugation is needed
+                        rotations = ch_data['data'].copy()
+                        rotations[:, :3] *= -1.0
+                    else: # There is a mode 8, which I haven't come across.  Mode 0 is for transform / scale.
+                        print("Warning! Unhandled rotation mode: {}.  Please report.".format(ch_data['mode'] == 7))
+                    full_ani_struct.append({'bone': it3_contents[kan_blocks[i]]['info_name'],
+                        'type': ani_channel, 'inputs': ch_data['ticks'], 'outputs': rotations})
+                else:
+                    full_ani_struct.append({'bone': it3_contents[kan_blocks[i]]['info_name'],
+                        'type': ani_channel, 'inputs': ch_data['ticks'], 'outputs': ch_data['data'][:, :3].copy()})
+    return(full_ani_struct)
 
 def obtain_mesh_data (f, it3_contents, it3_filename, preserve_gl_order = False, trim_for_gpu = False):
     vpax_blocks = [i for i in range(len(it3_contents)) if it3_contents[i]['type']

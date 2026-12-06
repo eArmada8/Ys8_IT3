@@ -6,7 +6,7 @@ A script to get the mesh data and textures into and out of IT3 files.  IT3 rebui
 Please see the [wiki](https://github.com/eArmada8/Ys8_IT3/wiki), and the detailed documentation below.
 
 ## Credits:
-99.9% of my understanding of the IT3 format comes from the reverse engineering work of [TwnKey](https://github.com/TwnKey), and specifically [TwnKey's model dumper](https://github.com/TwnKey/IT3Dumper), for which I am eternally grateful.  Also a huge thank you [uyjulian](https://github.com/uyjulian), for generously giving me the Falcom bz decompression algorithm from his [IT3 parser](https://gist.github.com/uyjulian/a6ba33dc29858327ffa0db57f447abe5).  Thank you to [Kyuuhachi](https://github.com/Kyuuhachi) for sharing his extensive findings on the structure of ITP and VPA8, for the C77 mode 2 decompression algorithm, for the algorithm used for segmenting meshes for vertex group restrictions, and his patient explanations of literally everything.
+99.9% of my understanding of the IT3 format comes from the reverse engineering work of [TwnKey](https://github.com/TwnKey), and specifically [TwnKey's model dumper](https://github.com/TwnKey/IT3Dumper), for which I am eternally grateful.  Also a huge thank you [uyjulian](https://github.com/uyjulian), for generously giving me the Falcom bz decompression algorithm from his [IT3 parser](https://gist.github.com/uyjulian/a6ba33dc29858327ffa0db57f447abe5).  Thank you to [Kyuuhachi](https://github.com/Kyuuhachi) for sharing his extensive findings on the structure of ITP and VPA8, for the C77 mode 2 decompression algorithm, for the algorithm used for segmenting meshes for vertex group restrictions, and his patient explanations of literally everything.  Thank you to lm (loamloao) for additional insights into material parameters, shader assignments, rotation orders (Euler angle sequences) for animations, and other parameters.
 
 None of this would be possible without the work of DarkStarSword and his amazing 3DMigoto-Blender plugin, of course.
 
@@ -14,12 +14,12 @@ I am very thankful for TwnKey, uyjulian, Kyuuhachi, lm, DarkStarSword, and the K
 
 ## AI Disclosure
 
-I used AI (Claude, attached to ghidra) to help me find a few persistent errors, but I wrote the code to fix those errors.
+I used AI (Claude, attached to ghidra) to help me find a few persistent errors, but I wrote the code to fix those errors.  Certain math functions were written by AI as well, with all code verified by me.
 
 ## Requirements:
 1. Python 3.10 and newer is required for use of these scripts.  It is free from the Microsoft Store, for Windows users.  For Linux users, please consult your distro.
 3. The output can be imported into Blender using DarkStarSword's amazing plugin: https://github.com/DarkStarSword/3d-fixes/blob/master/blender_3dmigoto.py (tested on commit [5fd206c](https://raw.githubusercontent.com/DarkStarSword/3d-fixes/5fd206c52fb8c510727d1d3e4caeb95dac807fb2/blender_3dmigoto.py))  ("4D" position and normal data import must be enabled.)
-4. ys8_it3_export_assets.py is dependent on lib_fmtibvb.py, which must be in the same folder.  
+4. ys8_it3_export_assets.py is dependent on lib_falcompress.py and lib_fmtibvb.py, which must be in the same folder.  ys8_gltf_to_meshes.py, ys8_it3_import_assets.py and ys8_it3_to_basic_gltf.py all require ys8_it3_export_assets.py to be in the same folder.
 
 ## Usage:
 
@@ -79,9 +79,11 @@ The default behavior of the script is to skip over non-rendered meshes such as h
 Shows help message.
 
 ### ys8_it3_to_basic_gltf.py
-Double click the python script to run and it will attempt to convert the IT3 model into a basic glTF model, with skeleton.  This tool as written is for obtaining the skeleton for rigging the .fmt/.ib/.vb/.vgmap meshes from the export tool.  *The meshes included in the model are not particularly useful as they cannot be exported back to IT3,* just delete them and import the exported meshes (.fmt/.ib/.vb./vgmap) instead - the tool only includes meshes because Blender refuses to open a glTF file without meshes.  After importing the meshes, Ctrl-click on the armature and parent (Object -> Parent -> Armature Deform {without the extra options}).
+Double click the python script to run and it will attempt to convert the IT3 model into a basic glTF model, with skeleton (in .glb format).  This tool as written is for obtaining the skeleton for rigging the .fmt/.ib/.vb/.vgmap meshes from the export tool.  *The meshes included in the model are not particularly useful as they cannot be exported back to IT3,* just delete them and import the exported meshes (.fmt/.ib/.vb./vgmap) instead - the tool only includes meshes because Blender refuses to open a glTF file without meshes.  After importing the meshes, Ctrl-click on the armature and parent (Object -> Parent -> Armature Deform {without the extra options}).
 
 The script has *very* basic texture support for IT3 files with MAT4/MAT6 blocks.  Place all the textures required in a 'textures' folder in the same folder as the .gltf file, in .png format.
+
+If the .it3 file has animations and the corresponding .mtb file is available in the same folder, then this script will also export all the animations in their own .glb format.  (Only translation, rotation and scale channels are supported.  UV scrolling and vertex color animations are not supported.)
 
 It will search the current folder for it3 files and convert them all, unless you use command line options.
 
@@ -92,10 +94,13 @@ It will search the current folder for it3 files and convert them all, unless you
 Shows help message.
 
 `-n, --no_axis_flip`
-Ys models has a Y up / -X forward orientation, the default behavior of the glTF conversion is to rotate the models to Z up / Y forward orientation by rotating the base node 90 degrees and transforming the position, normal and tangent data.  (The exporter does not do this, the user is expected to select Z up / Y forward on import in Blender so that exports can be used properly in game.  glTF import does not allow axis selection though, so this transform is needed.)  Use this option to override the default behavior and skip the transform.
+Ys models has a Z-up oriention, the default behavior of the glTF conversion is to rotate the models to Y-up orientation by rotating the base node 90 degrees about the X axis and transforming the position, normal and tangent data.  (The exporter does not do this, the user is expected to select Z-up / Y-forward on import in Blender so that exports can be used properly in game.  glTF import does not allow axis selection though, so this transform is needed.)  Use this option to override the default behavior and skip the transform.
 
 `-r, --render_no_skel`
 As the Ys models have world objects / bounding boxes etc that have no skeleton, the script by default skips including these since they are not useful in the glTF for weight painting etc.  If this option is invoked, the meshes without skeleton (weight groups) will be included in the glTF.  (This filters by RTY2 material variant, removing objects with a value of 8.  Thus non-skeletal objects meant to be rendered, such as eyes, will still be rendered.)
+
+`-t, --textformat`
+Output .gltf/.bin format instead of .glb format.
 
 `-o, --overwrite`
 Overwrite existing files without prompting.
