@@ -216,44 +216,43 @@ def parse_data_blocks (f):
 # My best attempt at recreating the Ys VIII compression algorithm (C77 aka FALCOM3).
 # Content should be a bytes-like object.
 def compress_data_block(content):
-    #print("Compressing data block.")
-    result = bytes()
+    len_content = len(content)
+    result = bytearray()
     offset = 0 # First byte of search buffer, anything behind this is already copied to result
     window = 1 # First byte of look-ahead buffer
     block_compressed = False
-    if len(content) > 2:
-        while window < len(content):
-            if content.find(content[window], offset, window) != -1:
-                byte_matches = [x for x in range(offset, window) if content[x] == content[window]]
-                for i in range(len(byte_matches)):
-                    if content[byte_matches[i]:window] == content[window:(window*2-byte_matches[i])]:
-                        len_repeat = window - byte_matches[i]
+    if len_content > 2:
+        while window < len_content:
+            byte_match = content.find(content[window], offset, window)
+            if byte_match != -1:
+                while byte_match != -1:
+                    if content[byte_match:window] == content[window:(window*2-byte_match)]:
+                        len_repeat = window - byte_match
                         num_repeats = 1
-                        while content[byte_matches[i]:window] ==\
-                            content[window + (num_repeats * len_repeat):(window*2-byte_matches[i]) + (num_repeats * len_repeat)]:
+                        max_repeats = 255 // len_repeat
+                        while (num_repeats < max_repeats and (content[byte_match:window] ==
+                            content[window + (num_repeats * len_repeat):(window*2-byte_match) + (num_repeats * len_repeat)])):
                             num_repeats += 1
-                        num_repeats = min(num_repeats, 255 // len_repeat)
-                        if window + len_repeat * num_repeats >= len(content):
+                        if window + len_repeat * num_repeats >= len_content:
                             num_repeats -= 1 # Compressed sequence cannot end on a repeat
                         if len_repeat * num_repeats > 1: # Do not compress doublet bytes, which increase file size
-                            result += struct.pack("<2B", 0, (window-offset)) + content[offset:window] +\
-                                struct.pack("<2B", len_repeat * num_repeats, len_repeat - 1)
+                            result.extend(struct.pack("<2B", 0, (window-offset)) + content[offset:window] +
+                                struct.pack("<2B", len_repeat * num_repeats, len_repeat - 1))
                             offset = window + len_repeat * num_repeats
                             window = offset + 1 
-                            result += content[offset:window]
+                            result.extend(content[offset:window])
                             offset += 1
                             break
+                    byte_match = content.find(content[window], byte_match + 1, window)
             if window - offset >= 255: # In actuality, window == 255 is fine
-                result += struct.pack("<2B", 0, 255) + content[offset:window]
+                result.extend(struct.pack("<2B", 0, 255) + content[offset:window])
                 offset = window
-            #if (window % (len(content) // 5) == 0):
-                #print("Progress: {0}%".format(round(window * 10 // (len(content)))*10))
             window += 1
-        if offset < len(content):
-            result += struct.pack("<2B", 0, (window-offset)) + content[offset:window]
+        if offset < len_content:
+            result.extend(struct.pack("<2B", 0, (window-offset)) + content[offset:window])
         block_compressed = True
     else:
-        result = content
+        result.extend(content)
     return(result, block_compressed)
 
 # Source: github.com/Aureole-Suite/Falcompress, thank you to Kyuuhachi
