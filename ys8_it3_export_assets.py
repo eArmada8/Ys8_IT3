@@ -469,7 +469,7 @@ def transform_rotations_with_jntv (xyz, base_q_wxyz, rotation_mode):
     raw_q = multiply_quats_w_numpy(multiply_quats_w_numpy(axis_qs[order[0]], axis_qs[order[1]]), axis_qs[order[2]])
     final_q = multiply_quats_w_numpy(raw_q, numpy.asarray(base_q_wxyz, dtype=numpy.float64))
     final_q[:, 1:] *= -1.0 # Conjugate (negate x, y, z)
-    return final_q[:, [1, 2, 3, 0]].tolist() # wxyz -> xyzw
+    return final_q[:, [1, 2, 3, 0]] # wxyz -> xyzw
 
 def obtain_animation_data (f, it3_contents):
     kan_blocks = [i for i in range(len(it3_contents)) if it3_contents[i]['type'] in ['KAN7']]

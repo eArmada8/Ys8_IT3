@@ -114,7 +114,7 @@ def split_animations_with_mtb (mtb_filename, ani_struct):
     with open(mtb_filename,'rb') as f:
         ani_timings, bones = read_mtb (f)
         inv_fps = 1.0 / ani_fps
-        ani_structs = []
+        clips = []
         seen_names = set()
         for i in range(len(ani_timings)):
             if ani_timings[i]['end'] < ani_timings[i]['start']:
@@ -127,17 +127,20 @@ def split_animations_with_mtb (mtb_filename, ani_struct):
                 clip_name = f"{base_name}_{suffix}"
                 suffix += 1
             seen_names.add(clip_name)
-            struct_ = []
-            for j in range(len(ani_struct)):
-                left = numpy.searchsorted(ani_struct[j]['inputs'], ani_timings[i]['start'], side='left')
-                right = numpy.searchsorted(ani_struct[j]['inputs'], ani_timings[i]['end'], side='right')
-                struct_.append({
-                    'bone': ani_struct[j]['bone'],
-                    'type': ani_struct[j]['type'],
-                    'inputs': (ani_struct[j]['inputs'][left:right] - ani_timings[i]['start']) * inv_fps,
-                    'outputs': ani_struct[j]['outputs'][left:right],
-                })
-            ani_structs.append({'name': clip_name, 'length': ani_timings[i]['length'], 'data': struct_})
+            clips.append((clip_name, ani_timings[i]))
+        starts = numpy.array([t['start'] for _, t in clips], dtype=numpy.int64)
+        ends = numpy.array([t['end'] for _, t in clips], dtype=numpy.int64)
+        ani_structs = [{'name': n, 'length': t['length'], 'data': []} for n, t in clips]
+        for i in range(len(ani_struct)):
+            inputs = ani_struct[i]['inputs'].astype(numpy.int64)
+            lefts = numpy.searchsorted(inputs, starts, side='left')
+            rights = numpy.searchsorted(inputs, ends, side='right')
+            for j in range(len(clips)):
+                ani_structs[j]['data'].append({
+                    'bone': ani_struct[i]['bone'],
+                    'type': ani_struct[i]['type'],
+                    'inputs': (inputs[lefts[j]:rights[j]] - starts[j]) * inv_fps,
+                    'outputs': ani_struct[i]['outputs'][lefts[j]:rights[j]]})
     return(ani_structs)
 
 def convert_matrix_to_trs (matrix):
