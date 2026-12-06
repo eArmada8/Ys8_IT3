@@ -77,6 +77,9 @@ def read_mtb (f):
                     f.seek(4,1)
                     size_entry, = struct.unpack("<I",f.read(4))
                     f.seek(size_entry,1)
+            elif sec_id == 0x10a: # From looking at c0010.mtb in Ys 9, may not work for Ys 8
+                num_entries, = struct.unpack("<I",f.read(4))
+                f.seek(num_entries*0x40,1)
             elif sec_id == 0x10d:
                 num_entries, = struct.unpack("<I",f.read(4))
                 f.seek(num_entries*0x1C,1)
@@ -98,7 +101,7 @@ def read_mtb (f):
                 f.seek(size_entry,1)
             elif sec_id in [0x11A,0x11C]:
                 f.seek({0x11A:32, 0x11C:4}[sec_id],1)
-            elif sec_id == 0x112:
+            elif sec_id == 0x122:
                 f.seek(12,1)
             else:
                 print("Unknown section!  Fail!  Start: {0}, Section ID: {1}".format(f.tell()-2, hex(sec_id)))
@@ -651,17 +654,24 @@ def process_it3 (it3_filename, flip_axis = True, render_non_skel_meshes = False,
     if skel_struct == False:
         print('Error: duplicate INFO names, corrupt IT3.  Skipping file...')
         return
-    if os.path.exists(it3_filename[:-4] + '.gltf') and (overwrite == False):
+    if (os.path.exists(it3_filename[:-4] + '.gltf')  or os.path.exists(it3_filename[:-4] + '.glb')) and (overwrite == False):
         if str(input(it3_filename[:-4] + ".gltf exists! Overwrite? (y/N) ")).lower()[0:1] == 'y':
             overwrite = True
-    if (overwrite == True) or not os.path.exists(it3_filename[:-4] + '.gltf'):
-        write_model_glTF(it3_filename, it3_contents, mesh_struct, skel_struct, flip_axis, render_non_skel_meshes, write_glb)
-        if os.path.exists(it3_filename[:-4]+'.mtb'):
-            print("Processing animations using {}...".format(it3_filename[:-4]+'.mtb'))
-            ani_structs = split_animations_with_mtb(it3_filename[:-4]+'.mtb', full_ani_struct)
-            gltf_base_data = write_ani_glTF_base(skel_struct, flip_axis)
-            for ani_struct in ani_structs:
-                write_ani_glTF(copy.deepcopy(gltf_base_data), it3_filename, ani_struct, write_glb, flip_axis)
+    if (overwrite == True) or not (os.path.exists(it3_filename[:-4] + '.gltf') or os.path.exists(it3_filename[:-4] + '.glb')):
+        if len(mesh_struct) > 0:
+            write_model_glTF(it3_filename, it3_contents, mesh_struct, skel_struct, flip_axis, render_non_skel_meshes, write_glb)
+        if len(full_ani_struct) > 0:
+            print("Processing animations...".format(it3_filename[:-4]+'.mtb'))
+            if os.path.exists(it3_filename[:-4]+'.mtb'):
+                print("Splitting animations using {}...".format(it3_filename[:-4]+'.mtb'))
+                ani_structs = split_animations_with_mtb(it3_filename[:-4]+'.mtb', full_ani_struct)
+                gltf_base_data = write_ani_glTF_base(skel_struct, flip_axis)
+                for ani_struct in ani_structs:
+                    write_ani_glTF(copy.deepcopy(gltf_base_data), it3_filename, ani_struct, write_glb, flip_axis)
+            else:
+                print("Missing animation script {0}!  If the .mtb file is available, rename it to {0} to process.".format(
+                    os.path.basename(it3_filename[:-4]+'.mtb')))
+    return
 
 if __name__ == "__main__":
     # Set current directory
