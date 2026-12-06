@@ -14,24 +14,34 @@ except ModuleNotFoundError as e:
 
 # C77 type 1 aka FALCOM3, thank you to TwnKey
 def parse_data_block_c77_1 (f, block_size, uncompressed_block_size, is_compressed):
+    cmp_data_len = block_size - 4
     if is_compressed:
-        contents = bytearray(uncompressed_block_size)
-        start = f.tell()
-        i = 0
-        while f.tell() < start + block_size - 4:
-            current_byte1, current_byte2 = struct.unpack("<2B", f.read(2))
+        cmp_data = memoryview(f.read(cmp_data_len))
+        unc_data = bytearray(uncompressed_block_size)
+        src_i, dst_i = 0, 0
+        while src_i < cmp_data_len:
+            current_byte1, current_byte2 = cmp_data[src_i], cmp_data[src_i+1]
+            src_i = src_i + 2
             if (current_byte1 == 0):
-                contents[i:i+current_byte2] = f.read(current_byte2)
-                i = i + current_byte2
+                unc_data[dst_i:dst_i+current_byte2] = cmp_data[src_i:src_i+current_byte2]
+                src_i += current_byte2
+                dst_i += current_byte2
             else:
-                for _ in range(current_byte1):
-                    contents[i] = contents[i-1-current_byte2]
-                    i = i + 1
-                contents[i:i+1] = f.read(1)
-                i = i + 1
+                offset = current_byte2 + 1
+                start = dst_i - offset
+                if current_byte1 <= offset:
+                    unc_data[dst_i:dst_i+current_byte1] = unc_data[start:start+current_byte1]
+                    dst_i += current_byte1
+                else:
+                    for _ in range(current_byte1):
+                        unc_data[dst_i] = unc_data[dst_i-offset]
+                        dst_i += 1
+                unc_data[dst_i] = cmp_data[src_i]
+                src_i += 1
+                dst_i += 1
     else:
-        contents = f.read(block_size - 4)
-    return(contents)
+        unc_data = f.read(cmp_data_len)
+    return(unc_data)
 
 # C77 type 2, thank you to Kyuuhachi (Aureole-Suite/Falcompress)
 def parse_data_block_c77_2 (f, block_size, uncompressed_block_size):
