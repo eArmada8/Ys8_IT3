@@ -489,12 +489,10 @@ def obtain_animation_data (f, it3_contents):
                         # Rotations is in Euler angles, modified by JNTV (base_q)
                         base_q = jntv_rotation.get(it3_contents[kan_blocks[i]]['info_name'], numpy.array([1.0, 0.0, 0.0, 0.0]))
                         rotations = transform_rotations_with_jntv(ch_data['data'][:, :3], base_q, ch_data['mode'])
-                    elif ch_data['mode'] == 7:
+                    else: # Modes 0, 7, 8.  8 is linear, 7 (and 0) is slerp
                         # Data is in quaternions, only conjugation is needed
                         rotations = ch_data['data'].copy()
                         rotations[:, :3] *= -1.0
-                    else: # There is a mode 8, which I haven't come across.  Mode 0 is for transform / scale.
-                        print("Warning! Unhandled rotation mode: {}.  Please report.".format(ch_data['mode'] == 7))
                     full_ani_struct.append({'bone': it3_contents[kan_blocks[i]]['info_name'],
                         'type': ani_channel, 'inputs': ch_data['ticks'], 'outputs': rotations})
                 else:
