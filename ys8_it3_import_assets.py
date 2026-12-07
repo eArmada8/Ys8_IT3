@@ -405,9 +405,9 @@ def create_matu (materials):
     return(matu_block)
 
 # .bonemap files are in the exact same format as .vgmap files.
-def create_bon3 (bonemap, node_name, compression_type = 3):
+def create_bon3 (bonemap, mesh_name, compression_type = 3):
     true_map = [k for k, v in sorted(bonemap.items(), key=lambda kv: kv[1])][1:] #Ignore the first entry, as the map starts at 1
-    bon3_block_data = (struct.pack("<I", 256) + node_name.encode().ljust(64, b'\x00')
+    bon3_block_data = (struct.pack("<I", 256) + mesh_name.encode().ljust(64, b'\x00')
         + struct.pack("<I", len(true_map))
         + create_data_blocks(b''.join([x.encode().ljust(64, b'\x00') for x in true_map]), compression_type)
         + create_data_blocks(b''.join([x.encode().ljust(64, b'\x00') for x in true_map]), compression_type)
@@ -579,18 +579,18 @@ def process_it3 (it3_filename, import_noskel = False, use_gl_order = False):
                     if valid_pattern.match(os.path.basename(filepath)[:-4])])
                 fmt_bitmask_file = it3_filename[:-4] + '/meshes/{}.fmt_bitmask'.format(safe_sectionname)
                 submeshes = []
-                # Read in custom bonemap if it exists
+                # Process the original bonemap, and replace with the custom bonemap if it exists
+                bon3_meshname, bonemap = section, {section: 0}
+                if 'BON3' in it3_contents[section]['contents']:
+                    f.seek(it3_contents[section]['offsets'][it3_contents[section]['contents'].index('BON3')])
+                    bon3_data = parse_bon3_block (f)
+                    bon3_meshname = bon3_data['mesh_name']
+                    bonemap.update({bon3_data['joints'][i]:i+1 for i in range(len(bon3_data['joints']))})
+                custom_bonemap = False
                 if os.path.exists(it3_filename[:-4] + '/meshes/{}.bonemap'.format(safe_sectionname)):
                     bonemap = read_struct_from_json(it3_filename[:-4] + '/meshes/{}.bonemap'.format(safe_sectionname))
-                    bon3_block = create_bon3(bonemap, section, compression_type)
+                    bon3_block = create_bon3(bonemap, bon3_meshname, compression_type)
                     custom_bonemap = True
-                else:
-                    bonemap = {section: 0}
-                    if 'BON3' in it3_contents[section]['contents']:
-                        f.seek(it3_contents[section]['offsets'][it3_contents[section]['contents'].index('BON3')])
-                        bon3_data = parse_bon3_block (f)
-                        bonemap.update({bon3_data['joints'][i]:i+1 for i in range(len(bon3_data['joints']))})
-                    custom_bonemap = False
                 for j in range(len(submeshfiles)):
                     print("Reading submesh {0}...".format(submeshfiles[j]))
                     try:
