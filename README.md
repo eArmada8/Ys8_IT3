@@ -83,7 +83,7 @@ Double click the python script to run and it will attempt to convert the IT3 mod
 
 The script has *very* basic texture support for IT3 files with MAT4/MAT6 blocks.  Place all the textures required in a 'textures' folder in the same folder as the .gltf file, in .png format.
 
-If the .it3 file has animations and the corresponding .mtb file is available in the same folder, then this script will also export all the animations in their own .glb format.  (Only translation, rotation and scale channels are supported.  UV scrolling and vertex color animations are not supported.)
+If the .it3 file has animations and the corresponding .mtb file is available in the same folder, then this script will also export all the animations in their own .glb format.  (Only translation, rotation and scale channels are supported.  UV scrolling and vertex color animations are not supported.)  *Note: The .mtb file should have the same name as the .it3 file - for Ys IX this may require renaming.*  For example, in the game the animations are in c0000m.it3 and the indices are in c0000.mtb.  Rename c0000.mtb to c0000m.mtb to match the IT3 file before running this script.
 
 It will search the current folder for it3 files and convert them all, unless you use command line options.
 
